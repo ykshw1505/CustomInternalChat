@@ -1,0 +1,36 @@
+{
+  "_comment": "社内チャットUIのセレクタ定義。--detect モードで候補を調べて書き換えてください。各項目は配列で、先頭から順に試行されます。",
+  "selectors": {
+    "input": [
+      "textarea[placeholder*='メッセージ']",
+      "textarea",
+      "div[contenteditable='true']"
+    ],
+    "send_button": [
+      "button[type='submit']",
+      "button[aria-label*='送信']",
+      "button[aria-label*='Send']",
+      "button:has(svg)"
+    ],
+    "loading_indicator": [
+      "[class*='loading']",
+      "[class*='spinner']",
+      "[class*='typing']",
+      "[aria-busy='true']"
+    ],
+    "response_messages": [
+      "[class*='assistant']",
+      "[class*='bot-message']",
+      "[data-role='assistant']",
+      "[class*='message']"
+    ]
+  },
+  "completion": {
+    "_comment": "検出方式: send_button_enabled（送信ボタン復活） / loading_hidden（ローディング消滅） / text_stable（テキスト安定; フォールバック）",
+    "strategies": ["send_button_enabled", "loading_hidden", "text_stable"],
+    "text_stable_seconds": 3.0,
+    "poll_interval_seconds": 0.5
+  },
+  "send_method": "click",
+  "_send_method_comment": "click = 送信ボタンをクリック / enter = Enterキーで送信"
+}
