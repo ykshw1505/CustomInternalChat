@@ -18,6 +18,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -51,13 +52,31 @@ logging.basicConfig(
 logger = logging.getLogger("chat-automation")
 
 
+def _local_appdata() -> Path:
+    username = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    return Path(
+        os.environ.get("LOCALAPPDATA", rf"C:\Users\{username}\AppData\Local")
+    )
+
+
 def default_chrome_profile_path() -> str:
     """Windows標準のChromeユーザーデータディレクトリを返す."""
-    username = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-    local_appdata = os.environ.get(
-        "LOCALAPPDATA", rf"C:\Users\{username}\AppData\Local"
-    )
-    return str(Path(local_appdata) / "Google" / "Chrome" / "User Data")
+    return str(_local_appdata() / "Google" / "Chrome" / "User Data")
+
+
+def default_automation_profile_path() -> str:
+    """自動化専用のユーザーデータディレクトリ（既存プロファイルの複製先）を返す."""
+    return str(_local_appdata() / "ChatAutomationProfile")
+
+
+def is_live_default_chrome_dir(path: str | Path) -> bool:
+    """Chromeが通常使用しているデフォルトの User Data ディレクトリかどうか判定する.
+
+    Chrome 136以降、このディレクトリへの自動化接続（CDP）はセキュリティ上の理由で
+    ブロックされるため、Playwrightから直接は使えない（about:blankのまま固まる）。
+    """
+    parts = [p.lower() for p in str(path).replace("\\", "/").rstrip("/").split("/") if p]
+    return len(parts) >= 3 and parts[-3:] == ["google", "chrome", "user data"]
 
 
 @dataclass
@@ -65,6 +84,8 @@ class Settings:
     chat_url: str
     profile_path: str
     profile_directory: str
+    automation_profile_path: str
+    allow_default_profile: bool
     response_timeout: float
     browser_channel: str
     prompts_file: Path
@@ -100,6 +121,10 @@ class Settings:
                 "CHROME_PROFILE_PATH", default_chrome_profile_path()
             ),
             profile_directory=os.environ.get("CHROME_PROFILE_DIRECTORY", "Default"),
+            automation_profile_path=os.environ.get(
+                "AUTOMATION_PROFILE_PATH", default_automation_profile_path()
+            ),
+            allow_default_profile=os.environ.get("ALLOW_DEFAULT_PROFILE", "") == "1",
             response_timeout=float(os.environ.get("RESPONSE_TIMEOUT", "60")),
             browser_channel=os.environ.get("BROWSER_CHANNEL", "chrome"),
             prompts_file=Path(os.environ.get("PROMPTS_FILE", BASE_DIR / "prompts.txt")),
@@ -115,16 +140,47 @@ class Settings:
 # ---------------------------------------------------------------------------
 
 
-def launch_browser(pw, settings: Settings) -> BrowserContext:
-    """既存Chromeプロファイルを引き継いだ永続コンテキストを起動する."""
+def resolve_user_data_dir(settings: Settings) -> tuple[Path, str]:
+    """実際に使うユーザーデータディレクトリとプロファイル名を決める.
+
+    Chrome 136以降、通常使用中のデフォルト User Data ディレクトリは
+    自動化接続がブロックされる（ブラウザは開くが about:blank のまま固まる）。
+    そのため、デフォルトディレクトリが指定されている場合は自動化専用の
+    複製ディレクトリ（--clone-profile で作成）に切り替える。
+    """
     profile_path = Path(settings.profile_path)
+
+    if is_live_default_chrome_dir(profile_path) and not settings.allow_default_profile:
+        automation_path = Path(settings.automation_profile_path)
+        if not automation_path.exists():
+            raise RuntimeError(
+                "Chrome 136以降のセキュリティ制限により、通常使用中のChromeプロファイル"
+                f"（{profile_path}）は自動化に使えません（about:blankのまま固まります）。\n"
+                "  次のいずれかを実行してください:\n"
+                "    1. python main.py --clone-profile\n"
+                "       … 既存プロファイル（Cookie等のログイン情報）を自動化専用"
+                f"ディレクトリ（{automation_path}）に複製する（推奨）\n"
+                "    2. python main.py --login\n"
+                "       … 空の自動化専用プロファイルでブラウザを開き、手動で一度ログインする\n"
+                "  （Chrome 135以前を使っている場合のみ .env に ALLOW_DEFAULT_PROFILE=1 "
+                "を設定すれば従来どおり直接使えます）"
+            )
+        logger.info("自動化専用プロファイルを使用します: %s", automation_path)
+        return automation_path, "Default"
+
     if not profile_path.exists():
         raise FileNotFoundError(
             f"Chromeプロファイルが見つかりません: {profile_path}\n"
             "  .env の CHROME_PROFILE_PATH を確認してください。"
         )
+    return profile_path, settings.profile_directory
 
-    args = [f"--profile-directory={settings.profile_directory}"]
+
+def launch_browser(pw, settings: Settings) -> BrowserContext:
+    """既存Chromeプロファイル（の複製）を引き継いだ永続コンテキストを起動する."""
+    profile_path, profile_directory = resolve_user_data_dir(settings)
+
+    args = [f"--profile-directory={profile_directory}"]
     launch_kwargs: dict = {
         "user_data_dir": str(profile_path),
         "headless": False,  # ログイン済みセッションの確認・SSO対応のため常に表示
@@ -137,10 +193,16 @@ def launch_browser(pw, settings: Settings) -> BrowserContext:
         "ブラウザ起動: channel=%s profile=%s (%s)",
         settings.browser_channel,
         profile_path,
-        settings.profile_directory,
+        profile_directory,
     )
     try:
         return pw.chromium.launch_persistent_context(**launch_kwargs)
+    except PlaywrightTimeoutError as e:
+        raise RuntimeError(
+            "ブラウザへの接続がタイムアウトしました。about:blank のまま固まる場合は "
+            "Chrome 136以降の制限で通常プロファイルが使えない状態です。"
+            "python main.py --clone-profile を実行してください。"
+        ) from e
     except PlaywrightError as e:
         if "ProcessSingleton" in str(e) or "user data directory is already in use" in str(e):
             raise RuntimeError(
@@ -297,6 +359,113 @@ def send_prompt(page: Page, settings: Settings, prompt: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# --clone-profile / --login モード: 自動化専用プロファイルの準備
+# ---------------------------------------------------------------------------
+
+# ログインセッション引き継ぎに必要なファイル/ディレクトリのみ複製する
+# （Cache等の巨大データはコピーしない）
+_CLONE_PROFILE_ITEMS = [
+    "Preferences",
+    "Secure Preferences",
+    "Cookies",
+    "Cookies-journal",
+    "Login Data",
+    "Web Data",
+    "Network",          # Cookies の実体（新しめのChromeはこちら）
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+]
+
+
+def run_clone_profile(settings: Settings) -> None:
+    """既存Chromeプロファイルのログイン情報を自動化専用ディレクトリに複製する.
+
+    Chrome 136以降は通常使用中の User Data ディレクトリを自動化に使えないため、
+    Cookie・ログイン情報など必要最小限を複製した専用ディレクトリを作る。
+    実行前に起動中のChromeをすべて終了しておくこと（DBがロックされているため）。
+    """
+    source_root = Path(settings.profile_path)
+    source_profile = source_root / settings.profile_directory
+    dest_root = Path(settings.automation_profile_path)
+    dest_profile = dest_root / "Default"
+
+    if not source_profile.exists():
+        logger.error(
+            "複製元プロファイルが見つかりません: %s\n"
+            "  .env の CHROME_PROFILE_PATH / CHROME_PROFILE_DIRECTORY を確認してください。",
+            source_profile,
+        )
+        sys.exit(1)
+
+    logger.info("複製元: %s", source_profile)
+    logger.info("複製先: %s", dest_profile)
+    dest_profile.mkdir(parents=True, exist_ok=True)
+
+    errors = 0
+
+    local_state = source_root / "Local State"
+    if local_state.exists():
+        try:
+            shutil.copy2(local_state, dest_root / "Local State")
+        except OSError as e:
+            errors += 1
+            logger.warning("Local State のコピーに失敗: %s", e)
+
+    for name in _CLONE_PROFILE_ITEMS:
+        src = source_profile / name
+        if not src.exists():
+            continue
+        dst = dest_profile / name
+        try:
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
+            logger.info("コピー: %s", name)
+        except OSError as e:
+            errors += 1
+            logger.warning("%s のコピーに失敗: %s", name, e)
+
+    if errors:
+        logger.warning(
+            "%d 件のコピーに失敗しました。起動中のChromeをすべて終了してから"
+            "再実行してください（タスクトレイ常駐も含む）。",
+            errors,
+        )
+        sys.exit(1)
+
+    logger.info(
+        "複製が完了しました。以後の実行では %s が自動的に使われます。\n"
+        "  動作確認: python main.py --detect",
+        dest_root,
+    )
+
+
+def run_login(settings: Settings) -> None:
+    """自動化専用プロファイルでブラウザを開き、手動ログインさせるモード.
+
+    --clone-profile を使わない場合の代替。ここで一度ログインすれば
+    セッションがプロファイルに保存され、以後の実行で引き継がれる。
+    """
+    dest_root = Path(settings.automation_profile_path)
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    with sync_playwright() as pw:
+        context = launch_browser(pw, settings)
+        page = context.pages[0] if context.pages else context.new_page()
+        if settings.chat_url:
+            page.goto(settings.chat_url, wait_until="domcontentloaded")
+        page.bring_to_front()
+        input(
+            "\nブラウザ上でチャットアプリへのログインを済ませたら "
+            "Enter を押してください... "
+        )
+        context.close()
+    logger.info("ログインセッションを保存しました: %s", dest_root)
+
+
+# ---------------------------------------------------------------------------
 # --detect モード: セレクタ候補の自動列挙
 # ---------------------------------------------------------------------------
 
@@ -348,6 +517,7 @@ def run_detect(settings: Settings) -> None:
         page = context.pages[0] if context.pages else context.new_page()
         logger.info("ページを開いています: %s", settings.chat_url)
         page.goto(settings.chat_url, wait_until="domcontentloaded")
+        page.bring_to_front()
 
         input(
             "\nチャット画面が完全に表示されたら Enter を押してください "
@@ -413,8 +583,13 @@ def run_batch(settings: Settings, single_prompt: str | None) -> None:
         page = context.pages[0] if context.pages else context.new_page()
         logger.info("ページを開いています: %s", settings.chat_url)
         page.goto(settings.chat_url, wait_until="domcontentloaded")
-        # 初回レンダリング・リダイレクト完了待ち
-        page.wait_for_load_state("networkidle", timeout=30_000)
+        page.bring_to_front()
+        # 初回レンダリング・リダイレクト完了待ち（WebSocket常時接続のアプリでは
+        # networkidle にならないことがあるためタイムアウトしても続行する）
+        try:
+            page.wait_for_load_state("networkidle", timeout=15_000)
+        except PlaywrightTimeoutError:
+            pass
 
         for index, prompt in enumerate(prompts, start=1):
             output_path = settings.output_dir / f"{index:03d}.txt"
@@ -456,6 +631,17 @@ def main() -> None:
         help="ブラウザを開いてセレクタ候補を自動列挙するヘルパーモード",
     )
     parser.add_argument(
+        "--clone-profile",
+        action="store_true",
+        help="既存Chromeプロファイルのログイン情報を自動化専用ディレクトリに複製する"
+        "（Chrome 136以降で必要。実行前にChromeを終了すること）",
+    )
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="自動化専用プロファイルでブラウザを開き、手動ログインして保存する",
+    )
+    parser.add_argument(
         "-p",
         "--prompt",
         help="単発プロンプトを指定して実行（prompts.txt の代わり）",
@@ -470,7 +656,11 @@ def main() -> None:
     settings = Settings.load(Path(args.config))
 
     try:
-        if args.detect:
+        if args.clone_profile:
+            run_clone_profile(settings)
+        elif args.login:
+            run_login(settings)
+        elif args.detect:
             run_detect(settings)
         else:
             run_batch(settings, args.prompt)

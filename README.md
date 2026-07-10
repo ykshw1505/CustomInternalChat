@@ -33,19 +33,46 @@ copy .env.example .env
 | 変数名 | 必須 | デフォルト | 説明 |
 | --- | --- | --- | --- |
 | `CHAT_URL` | ✅ | - | 社内AIチャットのURL |
-| `CHROME_PROFILE_PATH` | - | `C:\Users\<USERNAME>\AppData\Local\Google\Chrome\User Data` | Chromeのユーザーデータディレクトリ |
+| `CHROME_PROFILE_PATH` | - | `C:\Users\<USERNAME>\AppData\Local\Google\Chrome\User Data` | 複製元のChromeユーザーデータディレクトリ |
 | `CHROME_PROFILE_DIRECTORY` | - | `Default` | User Data 内のプロファイル名（`Profile 1` など） |
+| `AUTOMATION_PROFILE_PATH` | - | `C:\Users\<USERNAME>\AppData\Local\ChatAutomationProfile` | 自動化専用プロファイルの複製先 |
+| `ALLOW_DEFAULT_PROFILE` | - | `0` | `1` でデフォルトプロファイルを直接使用（Chrome 135以前のみ） |
 | `RESPONSE_TIMEOUT` | - | `60` | レスポンス完了待ちタイムアウト（秒） |
 | `BROWSER_CHANNEL` | - | `chrome` | `chrome`（推奨）または `chromium` |
 | `PROMPTS_FILE` | - | `prompts.txt` | プロンプト一覧ファイル |
 | `OUTPUT_DIR` | - | `outputs` | レスポンス保存先ディレクトリ |
 
-> **注意:** 既存プロファイルを使うため、**起動中の Chrome をすべて終了してから**
-> 実行してください（プロファイルがロックされているとエラーになります）。
-> どうしても普段の Chrome と併用したい場合は、`CHROME_PROFILE_PATH` に
-> 別ディレクトリを指定して一度手動ログインし、そのプロファイルを使い回してください。
+## ⚠️ Chrome 136以降の重要な注意（about:blank のまま固まる問題）
+
+Chrome 136（2025年4月）以降、セキュリティ強化により **通常使用中のデフォルト
+User Data ディレクトリへの自動化接続がブロック**されました。デフォルトプロファイルを
+直接指定すると、ブラウザは起動するものの `about:blank` のまま何も表示されず固まります。
+
+そのため本ツールは「既存プロファイルのログイン情報を**自動化専用ディレクトリに複製**して使う」
+方式を採用しています。初回のみ以下のどちらかを実行してください:
+
+```powershell
+# 方法A（推奨）: 既存Chromeのログイン情報（Cookie等）を複製する
+#   ※ 実行前に起動中のChromeをすべて終了すること（タスクトレイ常駐も含む）
+python main.py --clone-profile
+
+# 方法B: 空の自動化専用プロファイルでブラウザを開き、手動で一度ログインする
+python main.py --login
+```
+
+複製先（既定: `C:\Users\<USERNAME>\AppData\Local\ChatAutomationProfile`）は
+以後の実行で自動的に使われ、普段の Chrome とは独立しているため**併用も可能**です。
+Cache などの巨大データはコピーされません（Cookie・ログイン情報・ストレージのみ）。
+
+> Chrome 135以前を使っている場合のみ、`.env` に `ALLOW_DEFAULT_PROFILE=1` を
+> 設定すればデフォルトプロファイルを従来どおり直接使えます。
 
 ## 使い方
+
+### 0. 自動化用プロファイルの準備（初回のみ）
+
+上記の「Chrome 136以降の重要な注意」を参照し、`--clone-profile` または
+`--login` を一度実行してください。
 
 ### 1. セレクタの検出（初回のみ）
 
@@ -123,7 +150,10 @@ project/
 
 | 症状 | 対処 |
 | --- | --- |
-| `Chromeプロファイルが使用中です` | 起動中の Chrome をすべて終了（タスクトレイ常駐も含む）してから再実行 |
+| ブラウザが `about:blank` のまま固まる | Chrome 136以降の制限。`python main.py --clone-profile`（または `--login`）を実行して自動化専用プロファイルを作成する |
+| `--clone-profile` でコピー失敗が出る | 起動中の Chrome をすべて終了（タスクトレイ常駐も含む）してから再実行 |
+| 複製したのにログイン画面が出る | アプリがセッションをCookie以外に保存している可能性。開いたブラウザ上で一度手動ログインすれば以後は保持される |
+| `Chromeプロファイルが使用中です` | 同じ自動化プロファイルを使う別プロセスが動いていないか確認して再実行 |
 | `テキスト入力欄が見つかりません` | `--detect` で候補を確認し `config.json` の `selectors.input` を修正 |
 | レスポンス完了がタイムアウトする | `RESPONSE_TIMEOUT` を延長、または `selectors.loading_indicator` / `selectors.send_button` を見直す |
 | ログイン画面が表示される | 開いたブラウザ上で一度手動ログインすればプロファイルに保存され、次回以降は不要 |
